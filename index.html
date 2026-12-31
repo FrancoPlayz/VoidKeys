@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>VoidKeys 3D v1.0.0-beta — Black MIDI Visualizer</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://w3.org' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23050811'/><text x='16' y='22' font-family='sans-serif' font-weight='bold' font-size='15' fill='%2300d4ff' text-anchor='middle'>VK</text></svg>" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+  body { background: #03050a; color: #e6edf3; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  header { background: #0a0e17; border-bottom: 1px solid #1a2336; padding: 10px 16px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; z-index: 10; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 16px; letter-spacing: 0.5px; }
+  .brand span.title { background: linear-gradient(135deg, #00d4ff, #a855f7, #ff2a5f); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .brand span.ver { font-size: 11px; font-weight: 600; color: #38bdf8; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.35); padding: 2px 7px; border-radius: 99px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, select, label.btn { background: #121826; color: #f0f6fc; border: 1px solid #243047; padding: 6px 11px; border-radius: 6px; cursor: pointer; font-size: 13px; transition: all 0.15s; }
+  button:hover, label.btn:hover { background: #1c253b; border-color: #3b4d70; }
+  button.primary { background: #0284c7; border-color: #38bdf8; font-weight: 600; }
+  button.primary:hover { background: #0369a1; }
+  button.recording { background: #dc2626; border-color: #f87171; animation: pulse 1.2s infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.65; } }
+  input[type="file"] { display: none; }
+  .stats { display: flex; gap: 14px; font-size: 13px; font-variant-numeric: tabular-nums; color: #8b949e; }
+  .stats span strong { color: #38bdf8; }
+  .slider-group { display: flex; align-items: center; gap: 5px; font-size: 12px; color: #8b949e; }
+  canvas { flex: 1; width: 100%; display: block; background: #03050a; }
+  #overlay { position: fixed; inset: 0; background: rgba(3,5,10,0.9); display: none; flex-direction: column; align-items: center; justify-content: center; gap: 14px; z-index: 50; }
+  .bar-wrap { width: 320px; height: 10px; background: #121826; border-radius: 99px; overflow: hidden; border: 1px solid #243047; }
+  #barFill { width: 0%; height: 100%; background: linear-gradient(90deg, #00d4ff, #a855f7); transition: width 0.1s; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">🌊 <span class="title">VoidKeys 3D</span> <span class="ver">v1.0.0-beta</span></div>
+  <div class="controls">
+    <label class="btn primary">Upload .MID (Max 235M) <input type="file" id="midiFile" accept=".mid,.midi" /></label>
+    <button id="demoBtn">Cascade Demo</button>
+    <button id="playBtn">Play / Pause</button>
+    <button id="resetBtn">Reset</button>
+    <button id="recBtn">Record Clip</button>
+    <div class="slider-group">Speed <input type="range" id="speedRange" min="0.25" max="2.5" step="0.05" value="1" /></div>
+    <div class="slider-group">Scroll <input type="range" id="zoomRange" min="150" max="900" step="25" value="440" /></div>
+    <select id="colorMode">
+      <option value="blue">Watery Blue (Abyssal)</option>
+      <option value="purple">Watery Purple (Bioluminescent)</option>
+      <option value="red">Watery Red (Crimson Tide)</option>
+      <option value="tri">Blue / Purple / Red Mix</option>
+    </select>
+  </div>
+  <div class="stats">
+    <span>Notes: <strong id="noteCount">0</strong></span>
+    <span>NPS: <strong id="npsCount">0</strong></span>
+    <span>Active: <strong id="activeCount">0</strong></span>
+  </div>
+</header>
+
+<div id="overlay">
+  <div id="loadStatus" style="font-weight:600;color:#f0f6fc;">Streaming Black MIDI into TypedArrays...</div>
+  <div class="bar-wrap"><div id="barFill"></div></div>
+  <div id="loadSub" style="font-size:12px;color:#8b949e;">0 notes indexed</div>
+</div>
+
+<canvas id="canvas"></canvas>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d', { alpha: false });
+
+const MAX_NOTES = 235000000;
+let noteStart = new Float32Array(0);
+let noteEnd = new Float32Array(0);
+let notePitch = new Uint8Array(0);
+let noteTrack = new Uint8Array(0);
+let totalNotes = 0;
+
+let playing = false;
+let currentTime = -1.5;
+let lastAudioTime = -1.5;
+let lastFrame = performance.now();
+let audioCtx = null;
+let audioDest = null;
+let activeOscs = 0;
+let mediaRecorder = null;
+let recordedChunks = [];
+const MAX_VOICES = 48;
+
+const ripples = [];
+
+const WATER_THEMES = {
+  blue: {
+    shades: ['#0077ff', '#00b4ff', '#00e5ff', '#38bdf8', '#0284c7'],
+    glow: '#00d9ff',
+    highlight: '#ccf7ff',
+    bar: '#7ce8ff'
+  },
+  purple: {
+    shades: ['#7c3aed', '#9333ea', '#c084fc', '#a855f7', '#6d28d9'],
+    glow: '#c084fc',
+    highlight: '#f3e8ff',
+    bar: '#e9d5ff'
+  },
+  red: {
+    shades: ['#dc2626', '#ff1e56', '#ff4d6d', '#e11d48', '#fb7185'],
+    glow: '#ff2a5f',
+    highlight: '#ffe4e6',
+    bar: '#fda4af'
+  }
+};
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = canvas.clientHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+function initAudio() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    audioDest = audioCtx.createMediaStreamDestination();
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+function triggerNoteAudio(pitch, duration) {
+  if (!audioCtx || activeOscs >= MAX_VOICES) return;
+  activeOscs++;
+  const now = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = 'triangle';
+  osc.frequency.setValueAtTime(440 * Math.pow(2, (pitch - 69) / 12), now);
+  gain.gain.setValueAtTime(0.055, now);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + Math.min(Math.max(duration, 0.08), 0.55));
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  if (audioDest) gain.connect(audioDest);
+  osc.start(now);
+  osc.stop(now + Math.min(Math.max(duration, 0.08), 0.55));
+  osc.onended = () => { activeOscs = Math.max(0, activeOscs - 1); };
+}
+
+function generateBlackDemo() {
+  const count = 24000;
+  noteStart = new Float32Array(count);
+  noteEnd = new Float32Array(count);
+  notePitch = new Uint8Array(count);
+  noteTrack = new Uint8Array(count);
+
+  let idx = 0, t = 0;
+  for (let wave = 0; wave < 24 && idx < count - 200; wave++) {
+    for (let i = 0; i < 88 && idx < count - 2; i++) {
+      const p1 = 21 + ((i + wave * 7) % 88);
+      const p2 = 108 - ((i + wave * 5) % 88);
+      noteStart[idx] = t; noteEnd[idx] = t + 0.14; notePitch[idx] = p1; noteTrack[idx] = wave % 10; idx++;
+      noteStart[idx] = t + 0.002; noteEnd[idx] = t + 0.14; notePitch[idx] = p2; noteTrack[idx] = (wave + 4) % 10; idx++;
+      t += 0.0038;
+    }
+    for (let p = 21; p <= 108 && idx < count; p++) {
+      noteStart[idx] = t; noteEnd[idx] = t + 0.35; notePitch[idx] = p; noteTrack[idx] = p % 10; idx++;
+    }
+    t += 0.42;
+  }
+  totalNotes = idx;
+  document.getElementById('noteCount').textContent = totalNotes.toLocaleString();
+  resetPlayback();
+}
+
+async function parseLargeMIDI(file) {
+  const overlay = document.getElementById('overlay');
+  const barFill = document.getElementById('barFill');
+  const loadStatus = document.getElementById('loadStatus');
+  const loadSub = document.getElementById('loadSub');
+  overlay.style.display = 'flex';
+  playing = false;
+
+  try {
+    const headerBuf = await file.slice(0, 14).arrayBuffer();
+    const hView = new DataView(headerBuf);
+    if (String.fromCharCode(hView.getUint8(0), hView.getUint8(1), hView.getUint8(2), hView.getUint8(3)) !== 'MThd') {
+      throw new Error('Invalid MIDI file');
+    }
+    const headerLen = hView.getUint32(4);
+    const numTracks = hView.getUint16(10);
+    const division = hView.getUint16(12);
+
+    let capacity = Math.min(Math.max(Math.floor(file.size / 4), 65536), MAX_NOTES);
+    let sArr = new Float32Array(capacity);
+    let eArr = new Float32Array(capacity);
+    let pArr = new Uint8Array(capacity);
+    let tArr = new Uint8Array(capacity);
+    let count = 0;
+
+    function growBuffers() {
+      const nextCap = Math.min(Math.floor(capacity * 1.5), MAX_NOTES);
+      if (nextCap <= capacity) return false;
+      const ns = new Float32Array(nextCap); ns.set(sArr); sArr = ns;
+      const ne = new Float32Array(nextCap); ne.set(eArr); eArr = ne;
+      const np = new Uint8Array(nextCap); np.set(pArr); pArr = np;
+      const nt = new Uint8Array(nextCap); nt.set(tArr); tArr = nt;
+      capacity = nextCap;
+      return true;
+    }
+
+    const tempoEvents = [{ tick: 0, tempo: 500000 }];
+    let filePos = 8 + headerLen;
+
+    const trackMeta = [];
+    while (filePos + 8 <= file.size && trackMeta.length < numTracks) {
+      const trkHdr = new DataView(await file.slice(filePos, filePos + 8).arrayBuffer());
+      const tag = String.fromCharCode(trkHdr.getUint8(0), trkHdr.getUint8(1), trkHdr.getUint8(2), trkHdr.getUint8(3));
+      const trkLen = trkHdr.getUint32(4);
+      if (tag !== 'MTrk') break;
+      trackMeta.push({ offset: filePos + 8, length: trkLen, index: trackMeta.length });
+      filePos += 8 + trkLen;
+    }
+
+    function tickToSec(tick) {
+      let sec = 0, lastT = 0, curTempo = 500000;
+      for (let i = 0; i < tempoEvents.length; i++) {
+        const te = tempoEvents[i];
+        if (te.tick >= tick) break;
+        sec += ((te.tick - lastT) / division) * (curTempo / 1e6);
+        lastT = te.tick;
+        curTempo = te.tempo;
+      }
+      sec += ((tick - lastT) / division) * (curTempo / 1e6);
+      return sec;
+    }
+
+    for (let t = 0; t < Math.min(trackMeta.length, 4); t++) {
+      const tm = trackMeta[t];
+      if (tm.length > 32 * 1024 * 1024) continue;
+      const buf = new Uint8Array(await file.slice(tm.offset, tm.offset + tm.length).arrayBuffer());
+      let p = 0, tick = 0, run = 0;
+      while (p < buf.length) {
+        let v = 0, b; do { b = buf[p++]; v = (v << 7) | (b & 0x7f); } while (b & 0x80 && p < buf.length);
+        tick += v;
+        let st = buf[p];
+        if (st < 0x80) st = run; else { p++; run = st; }
+        const tp = st & 0xf0;
+        if (tp === 0x90 || tp === 0x80 || tp === 0xA0 || tp === 0xB0 || tp === 0xE0) p += 2;
+        else if (tp === 0xC0 || tp === 0xD0) p += 1;
+        else if (st === 0xFF) {
+          const mt = buf[p++];
+          let l = 0; do { b = buf[p++]; l = (l << 7) | (b & 0x7f); } while (b & 0x80 && p < buf.length);
+          if (mt === 0x51 && l === 3) {
+            tempoEvents.push({ tick, tempo: (buf[p] << 16) | (buf[p + 1] << 8) | buf[p + 2] });
+          }
+          p += l;
+        } else if (st === 0xF0 || st === 0xF7) {
+          let l = 0; do { b = buf[p++]; l = (l << 7) | (b & 0x7f); } while (b & 0x80 && p < buf.length);
+          p += l;
+        }
+      }
+    }
+    tempoEvents.sort((a, b) => a.tick - b.tick);
+
+    const activeStart = new Float32Array(128);
+    const activeFlag = new Uint8Array(128);
+
+    for (let t = 0; t < trackMeta.length; t++) {
+      const tm = trackMeta[t];
+      activeFlag.fill(0);
+      let posInTrack = 0, tick = 0, run = 0;
+      const CHUNK_SIZE = 16 * 1024 * 1024;
+
+      while (posInTrack < tm.length && count < MAX_NOTES) {
+        const readLen = Math.min(CHUNK_SIZE, tm.length - posInTrack);
+        const buf = new Uint8Array(await file.slice(tm.offset + posInTrack, tm.offset + posInTrack + readLen).arrayBuffer());
+        let p = 0;
+        const safeLimit = (posInTrack + readLen < tm.length) ? buf.length - 32 : buf.length;
+
+        while (p < safeLimit && count < MAX_NOTES) {
+          let v = 0, b; do { b = buf[p++]; v = (v << 7) | (b & 0x7f); } while (b & 0x80);
+          tick += v;
+          let st = buf[p];
+          if (st < 0x80) st = run; else { p++; run = st; }
+          const tp = st & 0xf0;
+
+          if (tp === 0x90 || tp === 0x80) {
+            const pitch = buf[p++];
+            const vel = buf[p++];
+            const sec = tickToSec(tick);
+            if (tp === 0x90 && vel > 0) {
+              if (activeFlag[pitch]) {
+                if (count >= capacity && !growBuffers()) break;
+                sArr[count] = activeStart[pitch];
+                eArr[count] = Math.max(sec, activeStart[pitch] + 0.015);
+                pArr[count] = pitch;
+                tArr[count] = t % 10;
+                count++;
+              }
+              activeStart[pitch] = sec;
+              activeFlag[pitch] = 1;
+            } else if (activeFlag[pitch]) {
+              if (count >= capacity && !growBuffers()) break;
+              sArr[count] = activeStart[pitch];
+              eArr[count] = Math.max(sec, activeStart[pitch] + 0.015);
+              pArr[count] = pitch;
+              tArr[count] = t % 10;
+              count++;
+              activeFlag[pitch] = 0;
+            }
+          } else if (tp === 0xA0 || tp === 0xB0 || tp === 0xE0) { p += 2; }
+          else if (tp === 0xC0 || tp === 0xD0) { p += 1; }
+          else if (st === 0xFF) {
+            const mt = buf[p++];
+            let l = 0; do { b = buf[p++]; l = (l << 7) | (b & 0x7f); } while (b & 0x80);
+            p += l;
+          } else if (st === 0xF0 || st === 0xF7) {
+            let l = 0; do { b = buf[p++]; l = (l << 7) | (b & 0x7f); } while (b & 0x80);
+            p += l;
+          }
+        }
+        posInTrack += p;
+        const pct = Math.min(95, Math.round(((tm.offset + posInTrack) / file.size) * 95));
+        barFill.style.width = pct + '%';
+        loadSub.textContent = `${count.toLocaleString()} / 235,000,000 max notes indexed`;
+        await new Promise(r => setTimeout(r, 0));
+      }
+    }
+
+    loadStatus.textContent = `Sorting ${count.toLocaleString()} notes for 60 FPS playback...`;
+    barFill.style.width = '98%';
+    await new Promise(r => setTimeout(r, 10));
+
+    const order = new Uint32Array(count);
+    for (let i = 0; i < count; i++) order[i] = i;
+    order.sort((a, b) => sArr[a] - sArr[b]);
+
+    noteStart = new Float32Array(count);
+    noteEnd = new Float32Array(count);
+    notePitch = new Uint8Array(count);
+    noteTrack = new Uint8Array(count);
+
+    for (let i = 0; i < count; i++) {
+      const src = order[i];
+      noteStart[i] = sArr[src];
+      noteEnd[i] = eArr[src];
+      notePitch[i] = pArr[src];
+      noteTrack[i] = tArr[src];
+    }
+
+    totalNotes = count;
+    document.getElementById('noteCount').textContent = totalNotes.toLocaleString();
+    resetPlayback();
+    playing = true;
+  } catch (err) {
+    alert('Error loading MIDI: ' + err.message);
+  } finally {
+    overlay.style.display = 'none';
+  }
+}
+
+function resetPlayback() {
+  currentTime = -1.5;
+  lastAudioTime = -1.5;
+  ripples.length = 0;
+}
+
+document.getElementById('demoBtn').onclick = () => { initAudio(); generateBlackDemo(); playing = true; };
+document.getElementById('playBtn').onclick = () => { initAudio(); playing = !playing; };
+document.getElementById('resetBtn').onclick = () => { resetPlayback(); };
+document.getElementById('midiFile').onchange = (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  initAudio();
+  parseLargeMIDI(file);
+};
+
+// Built-in WebM Video + Audio Clip Recorder (No FFmpeg needed)
+const recBtn = document.getElementById('recBtn');
+recBtn.onclick = () => {
+  initAudio();
+  if (mediaRecorder && mediaRecorder.state === 'recording') {
+    mediaRecorder.stop();
+    recBtn.textContent = 'Record Clip';
+    recBtn.classList.remove('recording');
+    return;
+  }
+  recordedChunks = [];
+  const canvasStream = canvas.captureStream(60);
+  const combined = new MediaStream([...canvasStream.getVideoTracks(), ...audioDest.stream.getAudioTracks()]);
+  mediaRecorder = new MediaRecorder(combined, { mimeType: 'video/webm;codecs=vp9,opus' });
+  mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) recordedChunks.push(e.data); };
+  mediaRecorder.onstop = () => {
+    const blob = new Blob(recordedChunks, { type: 'video/webm' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'voidkeys-v1.0.0-beta.webm';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+  mediaRecorder.start();
+  playing = true;
+  recBtn.textContent = 'Stop & Save';
+  recBtn.classList.add('recording');
+};
+
+function lowerBound(arr, len, targetTime) {
+  let lo = 0, hi = len;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid] < targetTime) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function getThemeForTrack(mode, track) {
+  if (mode === 'tri') {
+    const keys = ['blue', 'purple', 'red'];
+    return WATER_THEMES[keys[track % 3]];
+  }
+  return WATER_THEMES[mode] || WATER_THEMES.blue;
+}
+
+function draw3DKeyboard(W, playY, kbHeight, keyW, activeKeys, nowSec, mode) {
+  const isBlack = (k) => [1, 4, 6, 9, 11].includes(k % 12);
+  const baseTheme = mode === 'tri' ? WATER_THEMES.blue : (WATER_THEMES[mode] || WATER_THEMES.blue);
+
+  ctx.fillStyle = '#04070e';
+  ctx.fillRect(0, playY, W, kbHeight);
+
+  for (let k = 0; k < 88; k++) {
+    if (isBlack(k)) continue;
+    const x = k * keyW;
+    const w = keyW - 1.2;
+    const active = activeKeys[k];
+    const pressOffset = active ? 4 : 0;
+    const y = playY + pressOffset;
+    const h = kbHeight - pressOffset;
+
+    ctx.save();
+    if (active) {
+      ctx.shadowColor = active.glow;
+      ctx.shadowBlur = 28;
+      const wave = 0.5 + 0.25 * Math.sin(nowSec * 9 + k * 0.45);
+      const grad = ctx.createLinearGradient(x, y, x, y + h);
+      grad.addColorStop(0, active.highlight);
+      grad.addColorStop(0.22, active.color);
+      grad.addColorStop(wave, active.glow);
+      grad.addColorStop(1, active.highlight);
+      ctx.fillStyle = grad;
+    } else {
+      const grad = ctx.createLinearGradient(x, y, x, y + h);
+      grad.addColorStop(0, '#c8d6e5');
+      grad.addColorStop(0.16, '#eaf1f8');
+      grad.addColorStop(0.88, '#d5e0ec');
+      grad.addColorStop(1, '#8c9bb0');
+      ctx.fillStyle = grad;
+    }
+
+    ctx.fillRect(x, y, w, h - 6);
+    ctx.fillStyle = active ? active.highlight : '#6e7d91';
+    ctx.fillRect(x, y + h - 6, w, 6);
+    ctx.fillStyle = active ? 'rgba(255,255,255,0.65)' : 'rgba(255,255,255,0.28)';
+    ctx.fillRect(x, y, 1.6, h - 6);
+    ctx.restore();
+  }
+
+  for (let k = 0; k < 88; k++) {
+    if (!isBlack(k)) continue;
+    const x = k * keyW + keyW * 0.14;
+    const w = keyW * 0.72;
+    const active = activeKeys[k];
+    const pressOffset = active ? 3.5 : 0;
+    const y = playY + pressOffset;
+    const h = kbHeight * 0.62 - pressOffset;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+    ctx.fillRect(x + 2, y + 3, w, h + 2);
+
+    if (active) {
+      ctx.shadowColor = active.glow;
+      ctx.shadowBlur = 32;
+      const grad = ctx.createLinearGradient(x, y, x, y + h);
+      grad.addColorStop(0, '#09111e');
+      grad.addColorStop(0.4, active.color);
+      grad.addColorStop(0.82, active.glow);
+      grad.addColorStop(1, active.highlight);
+      ctx.fillStyle = grad;
+    } else {
+      const grad = ctx.createLinearGradient(x, y, x, y + h);
+      grad.addColorStop(0, '#252f42');
+      grad.addColorStop(0.82, '#0e131d');
+      grad.addColorStop(1, '#06090e');
+      ctx.fillStyle = grad;
+    }
+
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = active ? 'rgba(255,255,255,0.8)' : 'rgba(255,255,255,0.16)';
+    ctx.fillRect(x + 1.5, y + 1, w - 3, h - 7);
+    ctx.restore();
+  }
+
+  ctx.save();
+  ctx.shadowColor = baseTheme.glow;
+  ctx.shadowBlur = 18;
+  const barGrad = ctx.createLinearGradient(0, playY - 3, W, playY);
+  if (mode === 'tri') {
+    barGrad.addColorStop(0, '#00d9ff');
+    barGrad.addColorStop(0.5, '#c084fc');
+    barGrad.addColorStop(1, '#ff2a5f');
+  } else {
+    barGrad.addColorStop(0, baseTheme.glow);
+    barGrad.addColorStop(0.5, baseTheme.highlight);
+    barGrad.addColorStop(1, baseTheme.glow);
+  }
+  ctx.fillStyle = barGrad;
+  ctx.fillRect(0, playY - 2.5, W, 3);
+  ctx.restore();
+}
+
+function render(now) {
+  const dt = Math.min((now - lastFrame) / 1000, 0.1);
+  lastFrame = now;
+  const nowSec = now * 0.001;
+  const speed = parseFloat(document.getElementById('speedRange').value);
+  const pxPerSec = parseFloat(document.getElementById('zoomRange').value);
+  const colorMode = document.getElementById('colorMode').value;
+
+  if (playing) currentTime += dt * speed;
+
+  const W = canvas.width, H = canvas.height;
+  const kbHeight = 84;
+  const playY = H - kbHeight;
+  const keyW = W / 88;
+
+  const bgGrad = ctx.createLinearGradient(0, 0, 0, playY);
+  bgGrad.addColorStop(0, '#020409');
+  bgGrad.addColorStop(1, '#050a14');
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.strokeStyle = '#0b1220';
+  ctx.lineWidth = 1;
+  for (let k = 0; k < 88; k++) {
+    if ((k + 9) % 12 === 0) {
+      ctx.beginPath();
+      ctx.moveTo(k * keyW, 0);
+      ctx.lineTo(k * keyW, playY);
+      ctx.stroke();
+    }
+  }
+
+  const maxLookahead = playY / pxPerSec;
+  const startIdx = lowerBound(noteStart, totalNotes, Math.max(0, currentTime - 6.0));
+  const activeKeys = new Array(88).fill(null);
+  let nps = 0, activeNotes = 0, audioTriggered = 0;
+
+  const lastDrawnY = new Int32Array(88).fill(999999);
+
+  for (let i = startIdx; i < totalNotes; i++) {
+    const s = noteStart[i];
+    if (s > currentTime + maxLookahead) break;
+    const e = noteEnd[i];
+    if (e < currentTime) continue;
+
+    const pitch = notePitch[i];
+    if (pitch < 21 || pitch > 108) continue;
+
+    if (s >= currentTime - 1 && s <= currentTime) nps++;
+
+    const keyIdx = pitch - 21;
+    const trk = noteTrack[i];
+    const theme = getThemeForTrack(colorMode, trk);
+    const noteColor = theme.shades[trk % theme.shades.length];
+
+    if (playing && s > lastAudioTime && s <= currentTime) {
+      if (audioTriggered < 16) {
+        triggerNoteAudio(pitch, e - s);
+        audioTriggered++;
+      }
+      if (ripples.length < 75) {
+        ripples.push({
+          x: (keyIdx + 0.5) * keyW,
+          y: playY,
+          r: 3,
+          alpha: 0.75,
+          color: theme.glow
+        });
+      }
+    }
+
+    if (s <= currentTime && e >= currentTime) {
+      activeKeys[keyIdx] = {
+        color: noteColor,
+        glow: theme.glow,
+        highlight: theme.highlight
+      };
+      activeNotes++;
+    }
+
+    const yBottom = Math.min(playY, playY - (s - currentTime) * pxPerSec);
+    const yTop = Math.max(0, playY - (e - currentTime) * pxPerSec);
+    const h = Math.max(yBottom - yTop, 2);
+
+    const yInt = yTop | 0;
+    if (Math.abs(lastDrawnY[keyIdx] - yInt) < 1 && h <= 3) continue;
+    lastDrawnY[keyIdx] = yInt;
+
+    const x = keyIdx * keyW;
+    ctx.fillStyle = noteColor;
+    ctx.fillRect(x + 0.6, yTop, Math.max(keyW - 1.2, 1.5), h);
+  }
+
+  if (playing) lastAudioTime = currentTime;
+
+  for (let k = 0; k < 88; k++) {
+    const active = activeKeys[k];
+    if (!active) continue;
+    const x = k * keyW;
+    const beam = ctx.createLinearGradient(x, playY, x, playY - 125);
+    beam.addColorStop(0, active.glow + '66');
+    beam.addColorStop(0.5, active.color + '22');
+    beam.addColorStop(1, 'transparent');
+    ctx.fillStyle = beam;
+    ctx.fillRect(x - 3, playY - 125, keyW + 6, 125);
+  }
+
+  for (let rIdx = ripples.length - 1; rIdx >= 0; rIdx--) {
+    const rp = ripples[rIdx];
+    rp.r += dt * 95;
+    rp.alpha -= dt * 1.45;
+    if (rp.alpha <= 0) {
+      ripples.splice(rIdx, 1);
+      continue;
+    }
+    ctx.save();
+    ctx.globalAlpha = rp.alpha;
+    ctx.strokeStyle = rp.color;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.ellipse(rp.x, rp.y, rp.r * 1.35, rp.r * 0.35, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  draw3DKeyboard(W, playY, kbHeight, keyW, activeKeys, nowSec, colorMode);
+
+  document.getElementById('npsCount').textContent = nps.toLocaleString();
+  document.getElementById('activeCount').textContent = activeNotes.toLocaleString();
+  requestAnimationFrame(render);
+}
+
+generateBlackDemo();
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
